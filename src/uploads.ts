@@ -17,6 +17,13 @@ export const PART_BYTES = 8 * 1024 * 1024;
 export const MAX_FILE_BYTES = 20 * 1024 ** 3;
 const EXPIRY_MS = 48 * 3600 * 1000;
 
+export function readUploadPart(request: Request) {
+  return readRequestBytes(request, PART_BYTES, {
+    idleTimeoutMs: 30000,
+    totalTimeoutMs: 5 * 60 * 1000,
+  });
+}
+
 interface UploadFileIdentity {
   name: string;
   title: string;
@@ -292,12 +299,7 @@ export async function putPart(
   const claimed = request.headers.get("X-Part-SHA256");
   if (!claimed || !/^[0-9a-f]{64}$/.test(claimed))
     throw new HttpError(400, "hash_required", "分片校验和缺失");
-  const buffer =
-    preloaded ??
-    (await readRequestBytes(request, PART_BYTES, {
-      idleTimeoutMs: 30000,
-      totalTimeoutMs: 5 * 60 * 1000,
-    }));
+  const buffer = preloaded ?? (await readUploadPart(request));
   const bytes = buffer.byteLength;
   if (bytes > expected)
     throw new HttpError(413, "part_size", "实际分片超出允许字节数");

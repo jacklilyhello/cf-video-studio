@@ -8,7 +8,7 @@ import {
   completeUpload,
   cancelUpload,
   cancelExpiredUpload,
-  PART_BYTES,
+  readUploadPart,
 } from "./uploads";
 import { confirmProcessing } from "./jobs";
 import { executeDeletion, cancelDeletionPlan } from "./storage";
@@ -85,10 +85,7 @@ export class Coordinator extends DurableObject<Env> {
         partSlot = true;
         // Slow request ingress must not hold the shared control/mutation queue.
         // The slot also covers queued buffers and the eventual R2 mutation.
-        partBytes = await readRequestBytes(request, PART_BYTES, {
-          idleTimeoutMs: 30000,
-          totalTimeoutMs: 5 * 60 * 1000,
-        });
+        partBytes = await readUploadPart(request);
       }
       const previous = this.tail;
       this.tail = new Promise<void>((resolve) => (release = resolve));

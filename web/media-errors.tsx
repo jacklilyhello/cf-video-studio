@@ -173,6 +173,20 @@ export function explainMediaError(
       fileEffect: "重新登录不生成新文件，也不重新编码。",
       encoding: "none",
     });
+  if (upload && code === "upload_busy")
+    return result({
+      category: "upload-busy",
+      title: "上传服务暂时繁忙",
+      confirmed: "服务器暂时无法处理此上传请求。",
+      unknown: "完整原片的保存结果仍待核对。",
+      action: "resume-upload",
+      nextStep: context.retryLabel
+        ? "稍后点击“" + retryLabel + "”核对现有任务，再继续上传。"
+        : "稍后点击“重试”或重选同一原文件，已确认的分片会先核对再复用。",
+      encoding: "none",
+      fileEffect: "续传会继续保存同一份原片。",
+      retryable: true,
+    });
   if (
     context.startRequest &&
     (inCodes(code, [

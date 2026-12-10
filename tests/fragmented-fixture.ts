@@ -51,23 +51,43 @@ export function fragmentedMp4Fixture(
     indexEvery?: number;
     initPadding?: number;
     edit?: boolean;
+    leadingEdit?:
+      | true
+      | {
+          movieStartTicks?: number;
+          mediaStartTicks?: number;
+          firstVideoCts?: number;
+          videoTimescale?: number;
+          segmentTicks?: number;
+        };
     audioPadding?: number;
     mdatPadding?: number;
     mehdSeconds?: number;
   } = {},
 ) {
+  const leadingEdit = options.leadingEdit === true ? {} : options.leadingEdit;
+  const timescale = (id: number) =>
+    leadingEdit ? (id === 1 ? (leadingEdit.videoTimescale ?? 90000) : 44100) : 1000;
+  const compositionOffset = (id: number, sample: number) =>
+    leadingEdit && id === 1
+      ? (leadingEdit.firstVideoCts ?? 3000)
+      : options.signedCts
+        ? sample ? -500 : 500
+        : 0;
   const original = sourceMp4Fixture({
     tail: false,
     audio: options.audio,
-    edit: options.edit,
+    edit: options.edit || !!leadingEdit,
   });
   const top = fixtureBoxes(original),
     ftyp = original.slice(top[0].start, top[0].end);
-  const rewrite = (a: number, z: number): Uint8Array =>
+  let nextTrackId = 0;
+  const rewrite = (a: number, z: number, trackId = 0): Uint8Array =>
     concat(
       ...fixtureBoxes(original, a, z).map((item) => {
         if (["moov", "trak", "mdia", "minf", "stbl"].includes(item.type)) {
-          let body = rewrite(item.data, item.end);
+          const id = item.type === "trak" ? ++nextTrackId : trackId;
+          let body = rewrite(item.data, item.end, id);
           if (item.type === "moov" && options.initPadding)
             body = concat(
               body,
@@ -88,7 +108,7 @@ export function fragmentedMp4Fixture(
                       0,
                       word(id),
                       word(1),
-                      word(options.defaults === "trex" ? 500 : 0),
+                      word(options.defaults === "trex" ? timescale(id) / 2 : 0),
                       word(options.defaults === "trex" ? 4 : 0),
                       word(0x2000000),
                     ),
@@ -100,14 +120,31 @@ export function fragmentedMp4Fixture(
         }
         if (["mvhd", "mdhd", "tkhd"].includes(item.type)) {
           const b = original.slice(item.data, item.end);
-          new DataView(b.buffer).setUint32(item.type === "tkhd" ? 20 : 16, 0);
+          const header = new DataView(b.buffer);
+          header.setUint32(item.type === "tkhd" ? 20 : 16, 0);
+          if (item.type === "mdhd") header.setUint32(12, timescale(trackId));
           return box(item.type, b);
         }
-        if (item.type === "edts")
+        if (item.type === "edts") {
+          if (leadingEdit && trackId === 1)
+            return box(
+              "edts",
+              box("elst", full(
+                0,
+                word(2),
+                word(leadingEdit.movieStartTicks ?? 33),
+                word(0xffffffff),
+                word(65536),
+                word(leadingEdit.segmentTicks ?? 0),
+                word(leadingEdit.mediaStartTicks ?? 3000),
+                word(65536),
+              )),
+            );
           return box(
             "edts",
             box("elst", full(0, word(1), word(0), word(0), word(65536))),
           );
+        }
         if (["stts", "stsc", "stco", "stss"].includes(item.type))
           return box(item.type, full(0, word(0)));
         if (item.type === "stsz") return box("stsz", full(0, word(0), word(0)));
@@ -182,17 +219,17 @@ export function fragmentedMp4Fixture(
               word(id),
               ...(options.addressing === "absolute" ? [long(offset)] : []),
               ...(options.defaults === "tfhd"
-                ? [word(500), word(4), word(0x2000000)]
+                ? [word(timescale(id) / 2), word(4), word(0x2000000)]
                 : []),
             ),
           );
           const perSample =
             options.defaults && options.defaults !== "trun" ? 0 : 0x700;
-          const cts = options.signedCts ? 0x800 : 0;
+          const cts = options.signedCts || (leadingEdit && id === 1) ? 0x800 : 0;
           const fields = [0, 1].map((n) =>
             concat(
-              ...(perSample ? [word(500), word(4), word(0x2000000)] : []),
-              ...(cts ? [word(n ? -500 : 500)] : []),
+              ...(perSample ? [word(timescale(id) / 2), word(4), word(0x2000000)] : []),
+              ...(cts ? [word(compositionOffset(id, n))] : []),
             ),
           );
           const trun = box(
@@ -207,7 +244,7 @@ export function fragmentedMp4Fixture(
           return box(
             "traf",
             tfhd,
-            box("tfdt", full(0x1000000, long(ordinal * 1000))),
+            box("tfdt", full(0x1000000, long(ordinal * timescale(id)))),
             trun,
           );
         }),
@@ -216,7 +253,7 @@ export function fragmentedMp4Fixture(
     moof = make(ids.map((_, i) => moof.length + 8 + i * 8));
     for (let i = 0; i < ids.length; i++)
       indices.get(ids[i])!.push({
-        time: ordinal * 1000 + (options.signedCts ? 500 : 0),
+        time: ordinal * timescale(ids[i]) + compositionOffset(ids[i], 0),
         offset,
         traf: i + 1,
       });

@@ -35,10 +35,12 @@
 | 路径 | 当前支持与限制 |
 | --- | --- |
 | 原片直接播放 | 保守支持普通 MP4 与部分 fMP4；受支持的 H.264/AVC 视频，可有一条 AAC-LC 双声道音轨或无音轨；加密、未知或复杂结构拒绝，不自动转码 |
-| fMP4 原片 MSE | 仅完整受支持索引子集；按需读取初始化、尾部索引与片段，仅在内存调整寻址头，不改变编码数据/时间戳或 R2 原片；不支持时预先选原生播放，附加后失败需明确原生重试 |
+| fMP4 原片 MSE | 适用于受支持的完整索引。按需读取初始化段、尾部索引与片段，并在内存调整寻址和经核验的编辑列表。保留编码样本和 R2 原片。不支持时预先选原生播放，附加后失败需明确原生重试 |
 | MP4 faststart | 独立的 copy-only 优化任务；输出非分片、前置索引的 `optimized.mp4`；输入受单次 R2 PUT **5 GiB − 5 MiB** 限制，与 20 GiB 上传上限分开 |
 | HLS 无损封装 | 经真实探测确认兼容的 H.264/AAC-LC 输入，输出 VOD 播放列表及 TS 分片；不授权重新编码 |
 | 转码 | 需可信探测信息和新报价；一次确认选择原分辨率、1080p 或 720p 一档，H.264/AAC，默认不放大小源 |
+
+部分 fMP4 用前置空编辑对齐音画，后接一段延续至轨道结尾的正常速率编辑。检查器能精确保留这类时间轴时，可复用已上传的原片。重新检查后，在管理员预览中核对画面、声音和拖动，再建立并发布原片播放版本。
 
 多轨、字幕、附件、HDR、旋转及超出内存/磁盘范围的处理会停止等待审阅；本版本没有自动保留这些复杂特性的通用流程。浏览器可否解码仍取决于具体文件、平台和浏览器；结构支持不是所有设备兼容保证。
 
@@ -134,10 +136,12 @@ Prefer Original playback / Preview original. Compatible MP4 streams from private
 | Path | Scope |
 | --- | --- |
 | Direct original | Supported classic MP4 and some fMP4; supported H.264/AVC, optional single AAC-LC stereo track or no audio; encrypted/unknown/complex structures are rejected without automatic transcode |
-| fMP4 MSE | Supported complete-index subset, bounded initialization/index/fragment reads and in-memory addressing adjustment; encoded data, timestamps and source remain unchanged. Unsupported cases select native playback before attachment; later failures require explicit native retry |
+| fMP4 MSE | Uses supported complete indexes, bounded initialization/index/fragment reads and in-memory adjustments to addressing and verified edit lists. Preserves encoded samples and the R2 source. Unsupported cases select native playback before attachment. Later failures require explicit native retry |
 | MP4 faststart | Separately confirmed copy-only task, producing independent non-fragmented front-index `optimized.mp4`; input limit **5 GiB − 5 MiB** from the R2 single-PUT path |
 | Lossless HLS | Actually probed compatible H.264/AAC-LC input; VOD playlist and TS segments; no re-encoding authorization |
 | Transcode | Trusted probe and new quote, one source-resolution/1080p/720p quality, H.264/AAC and no default upscaling |
+
+Some fMP4 files align audio and video with a leading empty edit followed by a normal-rate edit that continues to the end of the track. When the checker can preserve that timeline exactly, you can reuse the uploaded source. Recheck the original, verify video, sound and seeking in the administrator preview, then create and publish an original playback version.
 
 Multiple tracks, subtitles, attachments, HDR, rotation and exceeded memory/disk stop for review. General preservation of these complex features is not implemented. Actual decoding depends on the file, platform and browser; structural support does not guarantee every device.
 

@@ -154,6 +154,10 @@ class FakeBuffer extends EventTarget {
   }[] = [];
   maxRetainedBytes = 0;
   removals: [number, number][] = [];
+  private readonly timelines = new Map<
+    number,
+    { timescale: number; mediaTime: number }
+  >();
   get buffered() {
     const ranges = this.retained
       .map((range) => ({
@@ -186,26 +190,63 @@ class FakeBuffer extends EventTarget {
   }
   appendBuffer(bytes: Uint8Array) {
     this.beginMutation();
-    // These synthetic fixtures use explicit trun durations and timescale1000.
+    // These synthetic fixtures use version-zero init headers and explicit
+    // trun durations. Account for an optional composition offset and edit.
     // Model A/V intersection while open, and EOS extension to the highest end.
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const moof = fixtureBoxes(bytes).find((box) => box.type === "moof");
+    const top = fixtureBoxes(bytes);
+    const moov = top.find((box) => box.type === "moov");
+    for (const trak of moov ? fixtureBoxes(bytes, moov.data, moov.end) : []) {
+      if (trak.type !== "trak") continue;
+      const boxes = fixtureBoxes(bytes, trak.data, trak.end),
+        tkhd = boxes.find((box) => box.type === "tkhd")!,
+        mdia = boxes.find((box) => box.type === "mdia")!,
+        mdhd = fixtureBoxes(bytes, mdia.data, mdia.end).find(
+          (box) => box.type === "mdhd",
+        )!,
+        edts = boxes.find((box) => box.type === "edts"),
+        elst = edts
+          ? fixtureBoxes(bytes, edts.data, edts.end).find(
+              (box) => box.type === "elst",
+            )
+          : undefined;
+      this.timelines.set(view.getUint32(tkhd.data + 12), {
+        timescale: view.getUint32(mdhd.data + 12),
+        mediaTime: elst ? view.getInt32(elst.data + 12) : 0,
+      });
+    }
+    const moof = top.find((box) => box.type === "moof");
     const tracks = moof
       ? fixtureBoxes(bytes, moof.data, moof.end)
           .filter((box) => box.type === "traf")
           .map((traf) => {
             const boxes = fixtureBoxes(bytes, traf.data, traf.end),
+              tfhd = boxes.find((box) => box.type === "tfhd")!,
               tfdt = boxes.find((box) => box.type === "tfdt")!,
               trun = boxes.find((box) => box.type === "trun")!;
-            const start = Number(view.getBigUint64(tfdt.data + 4)) / 1000;
-            let duration = 0;
+            const { timescale, mediaTime } = this.timelines.get(
+              view.getUint32(tfhd.data + 4),
+            )!;
+            const hasOffset = !!(view.getUint32(trun.data) & 0x800);
+            let decodeTime = Number(view.getBigUint64(tfdt.data + 4)),
+              start = Infinity,
+              end = 0;
             for (
               let sample = 0;
               sample < view.getUint32(trun.data + 4);
               sample++
-            )
-              duration += view.getUint32(trun.data + 12 + sample * 12) / 1000;
-            return { start, end: start + duration };
+            ) {
+              const entry = trun.data + 12 + sample * (hasOffset ? 16 : 12),
+                duration = view.getUint32(entry),
+                time =
+                  decodeTime +
+                  (hasOffset ? view.getInt32(entry + 12) : 0) -
+                  mediaTime;
+              start = Math.min(start, time / timescale);
+              end = Math.max(end, (time + duration) / timescale);
+              decodeTime += duration;
+            }
+            return { start, end };
           })
       : [];
     const time = tracks[0]?.start ?? null;
@@ -288,6 +329,7 @@ async function fixture(
     fragments?: number;
     mdatPadding?: number;
     videoTailDurationTicks?: number;
+    leadingEdit?: true;
   } = {},
 ) {
   const bytes = fragmentedMp4Fixture({
@@ -347,6 +389,34 @@ async function fixture(
   return { video, config, ranges, controller, onFatal, revoke };
 }
 describe("fragment scheduling lifecycle, synthetic media only", () => {
+  it("preserves audio leading the edited video at startup and after trimming", async () => {
+    const f = await fixture({ fragments: 15, leadingEdit: true });
+    const attached = await attachFragmentedSourcePlayer(
+      f.video as unknown as HTMLVideoElement,
+      f.config,
+    );
+    expect(attached.kind).toBe("mse");
+    const buffer = FakeMedia.instances[0].buffer;
+    await vi.waitFor(() => {
+      expect(buffer.appended.some((x) => x.start === 7.033)).toBe(true);
+      expect(buffer.updating).toBe(false);
+    });
+    expect(buffer.retained[0].start).toBeCloseTo(0.033, 9);
+    // Model a browser reporting the initial buffered range from audio time.
+    buffer.retained[0].start = 0;
+    f.video.dispatchEvent(new Event("timeupdate"));
+    f.video.currentTime = 12.1;
+    f.video.dispatchEvent(new Event("seeking"));
+    await vi.waitFor(() => {
+      expect(buffer.removals).toContainEqual([0, 2]);
+      expect(buffer.appended.some((x) => x.start === 12.033)).toBe(true);
+    });
+    expect(buffer.removals).not.toContainEqual([0, 0.033]);
+    expect(buffer.removals).not.toContainEqual([0, 2.033]);
+    expect(f.onFatal).not.toHaveBeenCalled();
+    if (attached.kind === "mse") attached.dispose();
+  });
+
   it("physically evicts large old fragments before appending a new target without stalling at the byte cap", async () => {
     const f = await fixture({ fragments: 5, mdatPadding: 12 * 1024 ** 2 });
     const attached = await attachFragmentedSourcePlayer(

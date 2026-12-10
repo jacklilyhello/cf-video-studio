@@ -1,3 +1,8 @@
+import {
+  fragmentEditMediaTime,
+  type FragmentedMp4Edit,
+} from "../src/fragmented-mp4";
+
 // Playback packaging only: the caller must first obtain a complete, current
 // identity-bound source proof. These helpers never decode or change samples.
 export const SOURCE_FRAGMENTED_LIMITS = {
@@ -122,6 +127,7 @@ export interface FragmentedPlaybackProof {
       decodeEndSeconds: number;
       presentationStartSeconds: number;
       presentationEndSeconds: number;
+      edit?: FragmentedMp4Edit;
     }[];
   };
 }
@@ -132,11 +138,14 @@ export interface FragmentedPlaybackTrack {
   defaultDuration: number;
   defaultSize: number;
   defaultFlags: number;
+  edit?: { mediaStartTicks: number; offsetTicks: number };
 }
 export interface FragmentedPlaybackFragment {
   index: number;
   offset: number;
   length: number;
+  // Buffer removal must account for tracks that start before the video.
+  bufferStartSeconds: number;
   startSeconds: number;
   endSeconds: number;
   // Raw tfra PTS ticks, separately bound to each track's mdhd timescale.
@@ -295,6 +304,86 @@ function aacCodec(b: Uint8Array, entry: Box) {
   return "mp4a.40.2";
 }
 
+function normalizeTrackEdit(
+  bytes: Uint8Array,
+  trackBoxes: Box[],
+  movieTimescale: number,
+  trackTimescale: number,
+  verified: FragmentedMp4Edit | undefined,
+) {
+  const edits = trackBoxes.filter((box) => box.type === "edts");
+  if (edits.length > 1) fail("unsupported_edit_mapping");
+  if (!edits.length) {
+    if (verified !== undefined) fail("init_proof_mismatch");
+    return;
+  }
+  const source = edits[0];
+  const children = boxes(bytes, source.data, source.end);
+  const editList = one(children, "elst");
+  full(bytes, editList, [0]);
+  const length = editList.end - editList.data;
+  if (length < 8) fail("unsupported_edit_mapping");
+  const count = u32(bytes, editList.data + 4);
+  if (count === 1) {
+    if (
+      length !== 20 ||
+      u32(bytes, editList.data + 8) !== 0 ||
+      i32(bytes, editList.data + 12) !== 0 ||
+      u32(bytes, editList.data + 16) !== 65536
+    )
+      fail("unsupported_edit_mapping");
+    if (verified !== undefined) fail("init_proof_mismatch");
+    return;
+  }
+  if (
+    count !== 2 ||
+    length !== 32 ||
+    i32(bytes, editList.data + 12) !== -1 ||
+    u32(bytes, editList.data + 16) !== 65536 ||
+    u32(bytes, editList.data + 20) !== 0 ||
+    u32(bytes, editList.data + 28) !== 65536
+  )
+    fail("unsupported_edit_mapping");
+  const edit = {
+    movieStartTicks: u32(bytes, editList.data + 8),
+    movieTimescale,
+    mediaStartTicks: i32(bytes, editList.data + 24),
+  };
+  const offsetTicks = fragmentEditMediaTime(edit, trackTimescale);
+  if (offsetTicks === null) fail("unsupported_edit_mapping");
+  if (
+    !verified ||
+    verified.movieStartTicks !== edit.movieStartTicks ||
+    verified.movieTimescale !== edit.movieTimescale ||
+    verified.mediaStartTicks !== edit.mediaStartTicks
+  )
+    fail("init_proof_mismatch");
+  // The ISO-BMFF MSE byte stream guarantees a single rate-one edit. Fold
+  // the leading empty edit into its media offset without rounding or
+  // rewriting samples. Presentation coverage was verified by the source
+  // checker and is checked again on each appended fragment.
+  const body = new Uint8Array(20);
+  const fields = view(body);
+  fields.setUint32(4, 1);
+  fields.setInt32(12, offsetTicks);
+  fields.setUint32(16, 65536);
+  const replacement = encodedBox(
+    "edts",
+    concat(
+      ...children.map((box) =>
+        box === editList
+          ? encodedBox("elst", body)
+          : bytes.subarray(box.start, box.end),
+      ),
+    ),
+  );
+  return {
+    source,
+    replacement,
+    edit: { mediaStartTicks: edit.mediaStartTicks, offsetTicks },
+  };
+}
+
 function parseInit(prefix: Uint8Array, proof: FragmentedPlaybackProof) {
   if (prefix.length > SOURCE_FRAGMENTED_LIMITS.initBytes)
     fail("init_size_limit");
@@ -313,11 +402,11 @@ function parseInit(prefix: Uint8Array, proof: FragmentedPlaybackProof) {
     fail("encrypted_init");
   const mvhd = one(movie, "mvhd");
   full(prefix, mvhd, [0, 1]);
-  if (
-    mvhd.end - mvhd.data !== (prefix[mvhd.data] === 1 ? 112 : 100) ||
-    !u32(prefix, mvhd.data + (prefix[mvhd.data] === 1 ? 20 : 12))
-  )
+  const wideMovie = prefix[mvhd.data] === 1;
+  if (mvhd.end - mvhd.data !== (wideMovie ? 112 : 100))
     fail("invalid_movie_header");
+  const movieTimescale = u32(prefix, mvhd.data + (wideMovie ? 20 : 12));
+  if (!movieTimescale) fail("invalid_movie_header");
   const mvex = one(movie, "mvex"),
     defaults = new Map<number, FragmentedPlaybackTrack>();
   for (const trex of boxes(prefix, mvex.data, mvex.end)) {
@@ -343,7 +432,8 @@ function parseInit(prefix: Uint8Array, proof: FragmentedPlaybackProof) {
     });
   }
   const tracks: FragmentedPlaybackTrack[] = [],
-    codecs: string[] = [];
+    codecs: string[] = [],
+    replacements = new Map<Box, Uint8Array>();
   for (const trak of movie.filter((x) => x.type === "trak")) {
     const children = boxes(prefix, trak.data, trak.end),
       tkhd = one(children, "tkhd");
@@ -354,18 +444,6 @@ function parseInit(prefix: Uint8Array, proof: FragmentedPlaybackProof) {
     const inherited = defaults.get(id);
     if (!inherited || tracks.some((t) => t.id === id))
       fail("unknown_or_duplicate_track");
-    for (const edts of children.filter((x) => x.type === "edts")) {
-      const elst = one(boxes(prefix, edts.data, edts.end), "elst");
-      full(prefix, elst, [0]);
-      if (
-        elst.end - elst.data !== 20 ||
-        u32(prefix, elst.data + 4) !== 1 ||
-        u32(prefix, elst.data + 8) !== 0 ||
-        i32(prefix, elst.data + 12) !== 0 ||
-        u32(prefix, elst.data + 16) !== 65536
-      )
-        fail("unsupported_edit_mapping");
-    }
     const mdia = one(children, "mdia"),
       media = boxes(prefix, mdia.data, mdia.end);
     const mdhd = one(media, "mdhd");
@@ -469,7 +547,33 @@ function parseInit(prefix: Uint8Array, proof: FragmentedPlaybackProof) {
     );
     if (!verified || verified.timescale !== timescale)
       fail("init_proof_mismatch");
-    tracks.push({ ...inherited, type, timescale });
+    const normalized = normalizeTrackEdit(
+      prefix,
+      children,
+      movieTimescale,
+      timescale,
+      verified.edit,
+    );
+    if (normalized)
+      replacements.set(
+        trak,
+        encodedBox(
+          "trak",
+          concat(
+            ...children.map((box) =>
+              box === normalized.source
+                ? normalized.replacement
+                : prefix.subarray(box.start, box.end),
+            ),
+          ),
+        ),
+      );
+    tracks.push({
+      ...inherited,
+      type,
+      timescale,
+      ...(normalized ? { edit: normalized.edit } : {}),
+    });
     codecs.push(codec);
   }
   const video = tracks.find((t) => t.type === "video"),
@@ -483,7 +587,19 @@ function parseInit(prefix: Uint8Array, proof: FragmentedPlaybackProof) {
   )
     fail("init_proof_mismatch");
   return {
-    init: prefix.slice(0, moov.end),
+    init: replacements.size
+      ? concat(
+          prefix.subarray(0, ftyp.end),
+          encodedBox(
+            "moov",
+            concat(
+              ...movie.map((box) =>
+                replacements.get(box) ?? prefix.subarray(box.start, box.end),
+              ),
+            ),
+          ),
+        )
+      : prefix.slice(0, moov.end),
     initEnd: moov.end,
     tracks,
     videoTrackId: video.id,
@@ -652,12 +768,17 @@ export function parseFragmentedPlaybackPlan({
   if (tables.size !== init.tracks.length) fail("incomplete_fragment_index");
   const video = init.tracks.find((t) => t.id === init.videoTrackId)!,
     entries = tables.get(video.id)!;
+  const presentationTime = (ticks: number, track: FragmentedPlaybackTrack) => {
+    if (track.edit && ticks < track.edit.mediaStartTicks)
+      fail("unsupported_edit_mapping");
+    return (ticks - (track.edit?.offsetTicks ?? 0)) / track.timescale;
+  };
   const fragments = entries.map((entry, index) => {
     const nextOffset = entries[index + 1]?.offset ?? footer.offset;
     const length = safe(nextOffset - entry.offset),
-      startSeconds = entry.ticks / video.timescale;
+      startSeconds = presentationTime(entry.ticks, video);
     const endSeconds = entries[index + 1]
-      ? entries[index + 1].ticks / video.timescale
+      ? presentationTime(entries[index + 1].ticks, video)
       : Number(duration);
     if (
       (index === 0 && entry.offset !== init.initEnd) ||
@@ -669,19 +790,23 @@ export function parseFragmentedPlaybackPlan({
       (index === 0 && startSeconds > 0.25)
     )
       fail("unsupported_fragment_extent");
+    let bufferStartSeconds = index === 0 ? 0 : startSeconds;
     const trackTimes = init.tracks.map((track) => {
       const indexed = tables.get(track.id)![index];
+      const time = presentationTime(indexed.ticks, track);
       if (
         indexed.offset !== entry.offset ||
-        Math.abs(indexed.ticks / track.timescale - startSeconds) > 0.25
+        Math.abs(time - startSeconds) > 0.25
       )
         fail("unsupported_fragment_track_alignment");
+      bufferStartSeconds = Math.min(bufferStartSeconds, time);
       return { trackId: track.id, ticks: indexed.ticks, traf: indexed.traf };
     });
     return {
       index,
       offset: entry.offset,
       length,
+      bufferStartSeconds,
       startSeconds,
       endSeconds,
       trackTimes,
@@ -860,11 +985,10 @@ export function normalizeFragmentedMedia(
         sampleFlags(sampleFlag);
         if (!duration || !size || Math.abs(cts) > track.timescale * 2)
           fail("invalid_fragment_sample");
-        if (
-          !runIndex &&
-          !n &&
-          (safe(dts + cts) !== indexed.ticks || !sync(sampleFlag))
-        )
+        const pts = safe(dts + cts);
+        if (track.edit && pts < track.edit.mediaStartTicks)
+          fail("unsupported_edit_mapping");
+        if (!runIndex && !n && (pts !== indexed.ticks || !sync(sampleFlag)))
           fail("fragment_random_access_mismatch");
         dts = safe(dts + duration);
         offset = safe(offset + size);

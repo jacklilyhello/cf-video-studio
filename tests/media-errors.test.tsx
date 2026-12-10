@@ -241,6 +241,12 @@ describe("media causes choose evidence-based recovery rather than blanket transc
       encoding: "none",
       retryable: true,
     });
+    expect(explanation("upload_busy", "upload")).toMatchObject({
+      category: "upload-busy",
+      action: "resume-upload",
+      encoding: "none",
+      retryable: true,
+    });
     expect(explanation("part_conflict", "upload")).toMatchObject({
       category: "upload-integrity",
       action: "resume-upload",

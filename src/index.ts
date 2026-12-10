@@ -40,7 +40,7 @@ import {
   listDeletionPlans,
   getDeletionPlan,
 } from "./storage";
-import { PART_BYTES, uploadParts, uploadSpace } from "./uploads";
+import { PART_BYTES, readUploadPart, uploadParts, uploadSpace } from "./uploads";
 import {
   startAnalyticsSession,
   acceptAnalyticsSnapshot,
@@ -244,31 +244,56 @@ async function catalog(request: Request, env: Env, admin: boolean) {
       );
   return json({ items, total, page, pageSize: size });
 }
+// Workers isolates can serve several requests at once. Bound how many 8 MiB
+// parts each isolate can retain while reading or waiting for the Coordinator.
+let pendingUploadParts = 0;
 async function coordinate(
   request: Request,
   env: Env,
   path: string,
   publicationRevision?: number,
 ) {
+  const part =
+    request.method === "PUT" && /^\/uploads\/[^/]+\/parts\/\d+$/.test(path);
   const declared = request.headers.get("Content-Length");
   if (
-    request.method === "PUT" &&
-    /^\/uploads\/[^/]+\/parts\/\d+$/.test(path) &&
+    part &&
     declared &&
     /^\d+$/.test(declared) &&
     Number(declared) > PART_BYTES
   )
     throw new HttpError(413, "body_too_large", "请求内容过大");
-  const forwarding = forwardRequestBody(request);
   const headers = new Headers(request.headers);
   // This value is captured by the authenticated Worker, never supplied by the
   // browser. A later unpublish revokes requests waiting on ingress or the DO.
   headers.delete("X-Internal-Publication-Revision");
   if (publicationRevision !== undefined)
     headers.set("X-Internal-Publication-Revision", String(publicationRevision));
-  // The owned stream may close early and has no fixed-length transport promise.
-  // Keep the original part-size rejection above; the DO also measures real bytes.
+  // The forwarding stream may close early. The Coordinator measures real bytes.
   headers.delete("Content-Length");
+  if (part) {
+    if (pendingUploadParts >= 2) {
+      void request.body?.cancel().catch(() => {});
+      throw new HttpError(429, "upload_busy", "分片请求过多，请稍后重试");
+    }
+    pendingUploadParts++;
+    try {
+      // Receive the browser's stream before contacting the shared object.
+      // A buffered body also lets the runtime retry eligible transport failures.
+      const bytes = await readUploadPart(request);
+      return await env.COORDINATOR.get(
+        env.COORDINATOR.idFromName("admission"),
+      ).fetch("https://internal" + path, {
+        method: "PUT",
+        headers,
+        body: bytes as BodyInit,
+        signal: request.signal,
+      });
+    } finally {
+      pendingUploadParts--;
+    }
+  }
+  const forwarding = forwardRequestBody(request);
   try {
     return await env.COORDINATOR.get(
       env.COORDINATOR.idFromName("admission"),
@@ -838,17 +863,28 @@ export default {
             message: error instanceof Error ? error.message : "unknown_error",
           }).catch(() => {}),
         );
+      const uploadBusy =
+        !known &&
+        error instanceof Error &&
+        (("overloaded" in error && error.overloaded === true) ||
+          error.message.startsWith("Durable Object is overloaded.")) &&
+        /^\/api\/admin\/uploads(?:\/|$)/.test(new URL(request.url).pathname);
+      const failure = known
+        ? error
+        : uploadBusy
+          ? new HttpError(503, "upload_busy", "上传服务暂时繁忙，请稍后继续上传")
+          : new HttpError(500, "internal_error", "暂时无法完成请求，请稍后重试");
       return secure(
         json(
           {
             error: {
-              code: known ? error.code : "internal_error",
-              message: known ? error.message : "暂时无法完成请求，请稍后重试",
-              ...(known && error.details ? { details: error.details } : {}),
+              code: failure.code,
+              message: failure.message,
+              ...(failure.details ? { details: failure.details } : {}),
             },
             requestId,
           },
-          known ? error.status : 500,
+          failure.status,
         ),
         requestId,
       );

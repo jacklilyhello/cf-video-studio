@@ -202,7 +202,12 @@ function setup() {
     uploadPart,
     abort,
     head,
-    async outer(path: string, content?: BodyInit, headers: HeadersInit = {}) {
+    async outer(
+      path: string,
+      content?: BodyInit,
+      headers: HeadersInit = {},
+      signal?: AbortSignal,
+    ) {
       const signedIn = await login(
         request(
           "/api/admin/login",
@@ -217,7 +222,7 @@ function setup() {
         request(
           path,
           content,
-          undefined,
+          signal,
           { Origin: "https://coordinator", Cookie: cookie, ...headers },
           path.includes("/parts/") ? "PUT" : "POST",
         ),
@@ -270,27 +275,73 @@ describe("bounded request ingestion outside the Coordinator mutation queue", () 
     expect(f.uploadPart).not.toHaveBeenCalled();
     expect((await f.rate()).status).toBe(200);
   });
-  it("stops outer forwarding when two occupied slots reject the third body early", async () => {
+  it("bounds slow browser parts outside the Coordinator and rejects a third body early", async () => {
     const f = setup();
     const a = pendingStream(),
       b = pendingStream(),
       rejected = pendingStream();
-    const first = f.coordinator.fetch(part(a.content, a.abort.signal));
-    const second = f.coordinator.fetch(part(b.content, b.abort.signal));
-    const response = await f.outer(
-      "/api/admin/uploads/upload/parts/1",
-      rejected.content,
-      { "X-Part-SHA256": digest },
-    );
+    const receiveA = vi.spyOn(a.content, "getReader");
+    const receiveB = vi.spyOn(b.content, "getReader");
+    const forward = vi.spyOn(f.coordinator, "fetch");
+    const path = "/api/admin/uploads/upload/parts/1";
+    const headers = { "X-Part-SHA256": digest };
+    const first = f.outer(path, a.content, headers, a.abort.signal);
+    const second = f.outer(path, b.content, headers, b.abort.signal);
+    await vi.waitFor(() => {
+      expect(receiveA).toHaveBeenCalledOnce();
+      expect(receiveB).toHaveBeenCalledOnce();
+    });
+    expect(forward.mock.calls.some(([r]) => r.method === "PUT")).toBe(false);
+    const response = await f.outer(path, rejected.content, headers);
     expect(response.status).toBe(429);
     expect(rejected.cancel).toHaveBeenCalledOnce();
     expect(f.uploadPart).not.toHaveBeenCalled();
     expect(f.reservation()?.state).toBe("reserved");
-    a.abort.abort();
-    b.abort.abort();
-    expect((await first).status).toBe(408);
-    expect((await second).status).toBe(408);
     expect((await f.rate()).status).toBe(200);
+    a.stream.enqueue(bytes);
+    a.stream.close();
+    b.abort.abort();
+    expect((await first).status).toBe(200);
+    expect((await second).status).toBe(408);
+    expect((await f.outer(path, bytes, headers)).status).toBe(200);
+    expect(f.uploadPart).toHaveBeenCalledOnce();
+  });
+  it("returns a resumable response and logs a Durable Object queue timeout", async () => {
+    const f = setup();
+    const originalFetch = f.coordinator.fetch.bind(f.coordinator);
+    const failure = Object.assign(
+      new Error("Durable Object is overloaded. Requests queued for too long."),
+      { overloaded: true },
+    );
+    const fetch = vi.spyOn(f.coordinator, "fetch").mockImplementation((request) =>
+      request.method === "PUT"
+        ? Promise.reject(failure)
+        : originalFetch(request),
+    );
+    const response = await f.outer("/api/admin/uploads/upload/parts/1", bytes, {
+      "X-Part-SHA256": digest,
+    });
+    expect(response.status).toBe(503);
+    const requestId = response.headers.get("X-Request-ID");
+    expect(requestId).toBeTruthy();
+    expect(await response.json()).toMatchObject({
+      requestId,
+      error: { code: "upload_busy" },
+    });
+    expect(f.uploadPart).not.toHaveBeenCalled();
+    expect(f.reservation()?.state).toBe("reserved");
+    await vi.waitFor(() =>
+      expect(
+        f.native
+          .prepare("SELECT message FROM logs WHERE request_id = ?")
+          .get(requestId),
+      ).toMatchObject({ message: failure.message }),
+    );
+    fetch.mockRestore();
+    const retry = await f.outer("/api/admin/uploads/upload/parts/1", bytes, {
+      "X-Part-SHA256": digest,
+    });
+    expect(retry.status).toBe(200);
   });
   it("enforces original Content-Length and valid actual bytes in Node 22 before forwarding oversized parts", async () => {
     const f = setup();

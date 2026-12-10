@@ -16,6 +16,7 @@ import {
   storageList,
 } from "../src/storage";
 import type { Env, Version } from "../src/types";
+import type { SourceMp4Probe } from "../src/source-mp4";
 import { sourceMp4Fixture } from "./source-fixture";
 import { fixtureBoxes, fragmentedMp4Fixture } from "./fragmented-fixture";
 interface NativeStatement {
@@ -696,7 +697,7 @@ describe("private original preview and independent source versions with actual S
           "SELECT parser_version,result_json FROM source_structural_checks",
         )
         .get()!;
-      expect(proof.parser_version).toBe("iso-bmff-source-v5");
+      expect(proof.parser_version).toBe("iso-bmff-source-v6");
       expect(
         JSON.parse(String(proof.result_json)).fragmented.randomAccessIndex,
       ).toEqual({ basis, entries: 4 });
@@ -727,6 +728,62 @@ describe("private original preview and independent source versions with actual S
       unchangedSource(f);
     },
   );
+  it("persists the verified fMP4 timeline and publishes the same source after confirmation", async () => {
+    const f = setup({}, fragmentedMp4Fixture({ index: true, leadingEdit: true }));
+    await checkSource(f.env, f.videoId);
+    f.get.mockClear();
+    const checked = (await (
+      await checkSource(f.env, f.videoId, { fresh: false })
+    ).json()) as { source: { probe: SourceMp4Probe } };
+    expect(checked.source).toMatchObject({
+      compatible: true,
+      preparation: { structureProof: "persisted" },
+    });
+    expect(f.get).not.toHaveBeenCalled();
+    expect(checked.source.probe.fragmented?.tracks[0].edit).toEqual({
+      movieStartTicks: 33,
+      movieTimescale: 1000,
+      mediaStartTicks: 3000,
+    });
+    await expect(
+      createSourceVersion(
+        f.request({ sourceEtag: "source-etag", sourceRevision: "revision" }),
+        f.env,
+        f.videoId,
+      ),
+    ).rejects.toMatchObject({ code: "source_attestation_required" });
+    const confirmed = await createSourceVersion(
+      f.request({
+        sourceEtag: "source-etag",
+        sourceRevision: "revision",
+        attestation: {
+          played: true,
+          seeked: true,
+          audioConfirmed: true,
+          durationSeconds: checked.source.probe.durationSeconds,
+          seekFromSeconds: 0,
+          seekToSeconds: 1.25,
+        },
+      }),
+      f.env,
+      f.videoId,
+    );
+    const { version } = (await confirmed.json()) as { version: Version };
+    expect(
+      f.native
+        .prepare("SELECT published,current_version_id FROM videos WHERE id=?")
+        .get(f.videoId),
+    ).toEqual({ published: 0, current_version_id: null });
+    await publishVideo(f.request({ versionId: version.id }), f.env, f.videoId);
+    expect(
+      f.native
+        .prepare("SELECT published,current_version_id FROM videos WHERE id=?")
+        .get(f.videoId),
+    ).toEqual({ published: 1, current_version_id: version.id });
+    expect([...f.stored.keys()]).toEqual([f.key]);
+    expect(f.stored.get(f.key)?.bytes).toEqual(f.bytes);
+    expect(f.processor).not.toHaveBeenCalled();
+  });
   it.each([
     {
       name: "unknown basis",
@@ -819,7 +876,7 @@ describe("private original preview and independent source versions with actual S
         "SELECT parser_version,result_json FROM source_structural_checks",
       )
       .get()!;
-    expect(stored.parser_version).toBe("iso-bmff-source-v5");
+    expect(stored.parser_version).toBe("iso-bmff-source-v6");
     expect(JSON.parse(String(stored.result_json))).toEqual(
       (checked as { source: { probe: unknown } }).source.probe,
     );
@@ -2083,7 +2140,7 @@ describe("explicit cached preview preparation with actual SQLite", () => {
         "SELECT parser_version,result_json FROM source_structural_checks",
       )
       .get()!;
-    expect(stored.parser_version).toBe("iso-bmff-source-v5");
+    expect(stored.parser_version).toBe("iso-bmff-source-v6");
     expect(JSON.parse(String(stored.result_json)).nativeEdits).toEqual([
       {
         track: "video",

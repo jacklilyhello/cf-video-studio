@@ -103,6 +103,97 @@ describe("bounded original fMP4 playback packaging", () => {
     });
   });
 
+  it("folds a verified leading empty edit into the MSE init and plans seeks on the edited timeline", async () => {
+    const f = await setup({ leadingEdit: true, addressing: "absolute" });
+    const prefix = f.args.prefix.slice();
+    const originalEdits = descendants(prefix, "elst");
+    const rewrittenEdits = descendants(f.plan.init, "elst");
+    expect(originalEdits).toHaveLength(2);
+    expect(rewrittenEdits).toHaveLength(2);
+    const videoEdit = rewrittenEdits[0];
+    const fields = new DataView(f.plan.init.buffer);
+    expect(videoEdit.end - videoEdit.data).toBe(20);
+    expect(fields.getUint32(videoEdit.data + 4)).toBe(1);
+    expect(fields.getUint32(videoEdit.data + 8)).toBe(0);
+    expect(fields.getInt32(videoEdit.data + 12)).toBe(30);
+    expect(fields.getUint32(videoEdit.data + 16)).toBe(65536);
+    expect(
+      f.plan.init.subarray(rewrittenEdits[1].start, rewrittenEdits[1].end),
+    ).toEqual(prefix.subarray(originalEdits[1].start, originalEdits[1].end));
+    expect(f.args.prefix).toEqual(prefix);
+    expect(f.plan.init.length).toBe(f.plan.initEnd - 12);
+    expect(f.plan.fragments[0].offset).toBe(f.plan.initEnd);
+    expect(f.plan.fragments[0].startSeconds).toBeCloseTo(0.033, 9);
+    expect(f.plan.fragments[0].bufferStartSeconds).toBe(0);
+    expect(f.plan.fragments[0].endSeconds).toBeCloseTo(1.033, 9);
+    expect(f.plan.fragments[1].startSeconds).toBeCloseTo(1.033, 9);
+    expect(f.plan.fragments[1].bufferStartSeconds).toBe(1);
+    expect(f.plan.fragments[0].trackTimes.map((track) => track.ticks)).toEqual([
+      3000, 0,
+    ]);
+    const input = f.fragmentBytes();
+    const output = normalizeFragmentedMedia(input, f.plan.fragments[0], f.plan);
+    const oldMdat = fixtureBoxes(input).find((item) => item.type === "mdat")!;
+    const newMdat = fixtureBoxes(output).find((item) => item.type === "mdat")!;
+    expect(output.subarray(newMdat.start, newMdat.end)).toEqual(
+      input.subarray(oldMdat.start, oldMdat.end),
+    );
+    const oldTimes = descendants(input, "tfdt");
+    const newTimes = descendants(output, "tfdt");
+    expect(newTimes.map((item) => output.slice(item.start, item.end))).toEqual(
+      oldTimes.map((item) => input.slice(item.start, item.end)),
+    );
+    const normalized = concat(
+      f.plan.init,
+      ...f.plan.fragments.map((fragment) =>
+        normalizeFragmentedMedia(
+          f.fragmentBytes(fragment.index),
+          fragment,
+          f.plan,
+        ),
+      ),
+    );
+    const checked = await inspect(normalized);
+    expect(checked.compatible).toBe(true);
+    expect(checked.durationSeconds).toBeCloseTo(f.plan.durationSeconds, 9);
+    expect(
+      checked.fragmented?.tracks.map((track) => track.presentationStartSeconds),
+    ).toEqual(
+      f.proof.fragmented?.tracks.map((track) => track.presentationStartSeconds),
+    );
+  });
+
+  it("requires the leading edit in the initialization bytes to match its track proof", async () => {
+    const f = await setup({ leadingEdit: true });
+    const prefix = f.args.prefix.slice();
+    const videoEdit = descendants(prefix, "elst")[0];
+    set(prefix, videoEdit.data + 8, 32);
+    expect(() => parseFragmentedPlaybackPlan({ ...f.args, prefix })).toThrow(
+      "init_proof_mismatch",
+    );
+    const proof = structuredClone(f.proof);
+    delete proof.fragmented!.tracks[0].edit;
+    expect(() => parseFragmentedPlaybackPlan({ ...f.args, proof })).toThrow(
+      "init_proof_mismatch",
+    );
+    set(prefix, videoEdit.data + 20, 100);
+    expect(() => parseFragmentedPlaybackPlan({ ...f.args, prefix })).toThrow(
+      "unsupported_edit_mapping",
+    );
+  });
+
+  it("rejects a fragment sample that the leading edit would trim", async () => {
+    const f = await setup({ leadingEdit: true }),
+      input = f.fragmentBytes(),
+      run = descendants(input, "trun")[0];
+    const fields = new DataView(input.buffer);
+    expect(fields.getUint32(run.data) & 0xfff).toBe(0xf01);
+    set(input, run.data + 24, 2999);
+    expect(() =>
+      normalizeFragmentedMedia(input, f.plan.fragments[0], f.plan),
+    ).toThrow("unsupported_edit_mapping");
+  });
+
   it("relocates actual absolute-base header shapes and preserves every mdat byte and sample reference", async () => {
     const f = await setup({
       addressing: "absolute",

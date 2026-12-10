@@ -1,11 +1,13 @@
 import {
   FragmentInspectionError,
+  fragmentEditMediaTime,
   inspectFragments,
+  type FragmentedMp4Edit,
   type FragmentedMp4Summary,
   type FragmentTrack,
 } from "./fragmented-mp4";
 // Conservative ISO-BMFF metadata inspection. No samples are decoded here.
-export const SOURCE_MP4_PARSER_VERSION = "iso-bmff-source-v5";
+export const SOURCE_MP4_PARSER_VERSION = "iso-bmff-source-v6";
 export interface SourceMp4Index {
   basis: "bounded-top-level-box-scan";
   placement: "before-media" | "after-media" | "between-media" | "unknown";
@@ -520,17 +522,15 @@ export async function inspectSourceMp4(
       if (edits.length > 1) fail("unsupported_edit_list");
       let editMediaTime = 0,
         editDurationSeconds = 0,
-        editMovieStartSeconds = 0;
+        editMovieStartTicks = 0;
+      let fragmentEdit: FragmentedMp4Edit | undefined;
       if (edits.length) {
         const elst = child(b, edits[0], "elst");
         const entryCount = u32(b, elst.data + 4);
         if (
           u32(b, elst.data) !== 0 ||
           ![1, 2].includes(entryCount) ||
-          elst.end - elst.data !== 8 + entryCount * 12 ||
-          // Fragmented playback uses a separate MSE timeline contract and
-          // cannot inherit the native demuxer's empty-edit support.
-          (fragmented && entryCount !== 1)
+          elst.end - elst.data !== 8 + entryCount * 12
         )
           fail("unsupported_edit_list");
         let entry = elst.data + 8;
@@ -545,12 +545,14 @@ export async function inspectSourceMp4(
             u32(b, entry + 8) !== 0x10000
           )
             fail("unsupported_edit_list");
-          editMovieStartSeconds = delay / movieDuration.scale;
+          editMovieStartTicks = delay;
           entry += 12;
         }
-        const segment = u32(b, entry) / movieDuration.scale;
+        const segmentTicks = u32(b, entry);
+        const segment = segmentTicks / movieDuration.scale;
         const mediaTime = u32(b, entry + 4);
-        const presentationDuration = editMovieStartSeconds + segment;
+        const presentationDuration =
+          editMovieStartTicks / movieDuration.scale + segment;
         if (
           mediaTime >= 0x80000000 ||
           mediaTime / media.scale > 1 ||
@@ -574,6 +576,18 @@ export async function inspectSourceMp4(
               1 / movieDuration.scale)
         )
           fail("unsupported_edit_list");
+        if (fragmented && editMovieStartTicks) {
+          fragmentEdit = {
+            movieStartTicks: editMovieStartTicks,
+            movieTimescale: movieDuration.scale,
+            mediaStartTicks: mediaTime,
+          };
+          if (
+            segmentTicks !== 0 ||
+            fragmentEditMediaTime(fragmentEdit, media.scale) === null
+          )
+            fail("unsupported_edit_list");
+        }
         editMediaTime = mediaTime;
         editDurationSeconds = segment;
       }
@@ -772,6 +786,7 @@ export async function inspectSourceMp4(
           initialDurationSeconds: media.seconds,
           editMediaTime,
           editDurationSeconds,
+          ...(fragmentEdit ? { edit: fragmentEdit } : {}),
         });
         const tables = boxes(b, stbl.data, stbl.end);
         if (
@@ -963,8 +978,8 @@ export async function inspectSourceMp4(
           track: handler === "vide" ? "video" : "audio",
           mediaStartSeconds: editMediaTime / media.scale,
           durationSeconds: editDurationSeconds,
-          ...(editMovieStartSeconds > 0
-            ? { movieStartSeconds: editMovieStartSeconds }
+          ...(editMovieStartTicks > 0
+            ? { movieStartSeconds: editMovieStartTicks / movieDuration.scale }
             : {}),
         });
       }

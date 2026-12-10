@@ -278,7 +278,7 @@ export async function attachFragmentedSourcePlayer(
         // Trim both sides on seeks. Never retain the entire encoded original.
         const keepStart =
           plan.fragments.find((f) => f.endSeconds > Math.max(0, position - 10))
-            ?.startSeconds ?? 0;
+            ?.bufferStartSeconds ?? 0;
         const keepEnd =
           plan.fragments.find((f) => f.endSeconds >= position + 30)
             ?.endSeconds ?? plan.durationSeconds;
@@ -372,7 +372,7 @@ export async function attachFragmentedSourcePlayer(
               continue;
             }
             await mutate(() =>
-              buffer!.remove(fragment.startSeconds, fragment.endSeconds),
+              buffer!.remove(fragment.bufferStartSeconds, fragment.endSeconds),
             );
             loaded.delete(index);
             resident -= fragment.length;
@@ -383,8 +383,8 @@ export async function attachFragmentedSourcePlayer(
             const expired = [...loaded].filter(
               (n) => plan.fragments[n].endSeconds <= first.startSeconds,
             );
-            if (expired.length && first.startSeconds > 0) {
-              await mutate(() => buffer!.remove(0, first.startSeconds));
+            if (expired.length && first.bufferStartSeconds > 0) {
+              await mutate(() => buffer!.remove(0, first.bufferStartSeconds));
               for (const n of expired) {
                 resident -= plan.fragments[n].length;
                 loaded.delete(n);

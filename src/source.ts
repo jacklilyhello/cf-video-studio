@@ -2,6 +2,7 @@ import type { Env, Video, Version } from "./types";
 import { body, HttpError, id, json, now } from "./http";
 import { log } from "./logs";
 import { streamMp4Object } from "./mp4-response";
+import { fragmentEditMediaTime } from "./fragmented-mp4";
 import {
   inspectSourceMp4,
   SOURCE_MP4_PARSER_VERSION,
@@ -264,6 +265,7 @@ function validStructureProof(
           "decodeEndSeconds",
           "presentationStartSeconds",
           "presentationEndSeconds",
+          "edit",
         ]) ||
         !integer(track.id, 1, 0xffffffff) ||
         !["video", "audio"].includes(String(track.type)) ||
@@ -280,6 +282,23 @@ function validStructureProof(
         types.has(String(track.type))
       )
         return false;
+      if (track.edit !== undefined) {
+        const edit = track.edit;
+        if (
+          !record(edit) ||
+          !onlyKeys(edit, ["movieStartTicks", "movieTimescale", "mediaStartTicks"]) ||
+          !integer(edit.movieStartTicks, 1, 0xffffffff) ||
+          !integer(edit.movieTimescale, 1, 0xffffffff) ||
+          !integer(edit.mediaStartTicks, 0, 0x7fffffff) ||
+          fragmentEditMediaTime({
+            movieStartTicks: edit.movieStartTicks,
+            movieTimescale: edit.movieTimescale,
+            mediaStartTicks: edit.mediaStartTicks,
+          }, track.timescale) === null ||
+          track.presentationStartSeconds < edit.movieStartTicks / edit.movieTimescale
+        )
+          return false;
+      }
       ids.add(Number(track.id));
       types.add(String(track.type));
       samples += Number(track.sampleCount);

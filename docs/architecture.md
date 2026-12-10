@@ -51,7 +51,7 @@ Coordinator 序列化准入和破坏性修改。Processor 持久保存单任务�
 
 原片检查绑定视频、对象键、revision、ETag、字节数及 parser 版本，最多读取 5 MiB 元数据、最多八个并发读，检查等待 90 秒。成功完整证明存于 `source_structural_checks`，跨 isolate 复用；缺失/陈旧/无效证明重验。每个 GET/HEAD/Range 仍鉴权并核对对象目录、完成上传和真实 R2 HEAD。证明不表示 FFprobe/完整解码、实播或发布，明确重验不回落旧证明。
 
-支持的完整索引 fMP4 用浏览器 MSE 按需 Range 读取，仅在内存调整寻址，不改编码样本/时间戳/R2。初始化和尾索引各限 256 KiB、单片 16 MiB、保留编码片段 32 MiB。原生/MSE 能力和性能判断不证明实际硬件解码。更细的 MP4 约束见[API](api.md#中文)。
+支持的完整索引 fMP4 用浏览器 MSE 按需 Range 读取，在内存调整片段寻址及已核验的初始化段编辑列表。检查器按编辑映射计算每轨的呈现时间，浏览器按该时间轴定位片段。编码样本、片段内的时间戳和 R2 原片均保留。初始化和尾索引各限 256 KiB、单片 16 MiB、保留编码片段 32 MiB。原生/MSE 能力和性能判断不证明实际硬件解码。更细的 MP4 约束见[API](api.md#中文)。
 
 ### 处理、发布与停止
 
@@ -103,7 +103,7 @@ Sources use `videos/<videoId>/source/<sourceRevision>` and outputs `videos/<vide
 
 Structure proofs bind video/key/revision/ETag/bytes/parser. Inspection has a 5 MiB total read cap, eight concurrent reads and 90-second metadata deadline. Complete compatible proofs persist across isolates; invalid/missing/obsolete proofs require fresh inspection. Every media request still checks authorization, index/completed upload and actual HEAD. Proofs are not FFprobe/full decode, browser evidence or publication; explicit failed rechecks do not fall back to old proofs.
 
-Supported fully indexed fMP4 uses MSE ranges and in-memory addressing changes, preserving encoded samples/timestamps/R2. Initialization/index are each capped at 256 KiB, fragments 16 MiB and retained encoded fragments 32 MiB. Browser capability/performance predictions do not establish hardware decoding. See [API limits](api.md#english).
+Supported fully indexed fMP4 uses MSE ranges and adjusts fragment addressing and verified initialization edit lists in memory. The inspector maps each track onto the presentation timeline used for browser seeking. Encoded samples, timestamps inside fragments and the R2 source are preserved. Initialization and index reads are each capped at 256 KiB, fragments at 16 MiB and retained encoded fragments at 32 MiB. Browser capability/performance predictions do not establish hardware decoding. See [API limits](api.md#english).
 
 ### Processing, publication and stopping
 

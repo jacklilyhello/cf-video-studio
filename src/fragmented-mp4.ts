@@ -1,3 +1,33 @@
+export interface FragmentedMp4Edit {
+  movieStartTicks: number;
+  movieTimescale: number;
+  mediaStartTicks: number;
+}
+
+// An open-ended media edit after a leading empty edit can be expressed by
+// a single MSE edit if both offsets fit exactly on this track's tick grid.
+export function fragmentEditMediaTime(
+  edit: FragmentedMp4Edit,
+  trackTimescale: number,
+): number | null {
+  const { movieStartTicks, movieTimescale, mediaStartTicks } = edit;
+  if (
+    ![movieStartTicks, movieTimescale, trackTimescale].every(
+      (n) => Number.isInteger(n) && n > 0 && n <= 0xffffffff,
+    ) ||
+    !Number.isInteger(mediaStartTicks) ||
+    mediaStartTicks < 0 ||
+    mediaStartTicks >= 0x80000000 ||
+    mediaStartTicks > trackTimescale
+  )
+    return null;
+  const scaled = BigInt(movieStartTicks) * BigInt(trackTimescale);
+  const denominator = BigInt(movieTimescale);
+  if (scaled % denominator !== 0n) return null;
+  const equivalent = BigInt(mediaStartTicks) - scaled / denominator;
+  return equivalent >= 0n ? Number(equivalent) : null;
+}
+
 // Metadata and sample-table proof only. Sample payload bytes are never decoded.
 export interface FragmentedMp4Summary {
   basis: "bounded-fragment-sample-tables";
@@ -18,6 +48,7 @@ export interface FragmentedMp4Summary {
     decodeEndSeconds: number;
     presentationStartSeconds: number;
     presentationEndSeconds: number;
+    edit?: FragmentedMp4Edit;
   }[];
 }
 export interface FragmentTrack {
@@ -27,6 +58,7 @@ export interface FragmentTrack {
   initialDurationSeconds: number;
   editMediaTime: number;
   editDurationSeconds: number;
+  edit?: FragmentedMp4Edit;
 }
 export interface FragmentBox {
   type: string;
@@ -170,6 +202,17 @@ export function inspectFragments(input: {
     } else fail("unsupported_fragment_init");
   }
   if (defaults.size !== input.tracks.length) fail("missing_fragment_defaults");
+  // Some muxers write the same whole-second ceiling in their movie and
+  // fragment headers. Derive playback duration from verified samples even in
+  // that case, and only allow the rounded value when both headers agree.
+  const roundedDuration =
+    Number.isInteger(input.movieDurationSeconds) &&
+    input.movieDurationSeconds === declaredDuration
+      ? declaredDuration
+      : null;
+  const durationMatches = (header: number, verifiedEnd: number) =>
+    Math.abs(header - verifiedEnd) <= 0.25 ||
+    (header === roundedDuration && header === Math.ceil(verifiedEnd));
   const states = new Map<number, State>(
     input.tracks.map((track) => [
       track.id,
@@ -435,13 +478,20 @@ export function inspectFragments(input: {
     )
       fail("fragment_track_samples_required");
     flushTimeline(state, Infinity);
-    const start = state.presentationStart / state.timescale,
-      end = state.presentationEnd / state.timescale;
+    // Mapping to a single edit must not expose samples before the original
+    // media start, which the leading empty edit would have kept off-screen.
+    if (state.edit && state.presentationStart < 0)
+      fail("unsupported_edit_list");
+    const delay = state.edit
+      ? state.edit.movieStartTicks / state.edit.movieTimescale
+      : 0;
+    const start = state.presentationStart / state.timescale + delay,
+      end = state.presentationEnd / state.timescale + delay;
     if (
       Math.abs(start) > 0.25 ||
       end <= 0 ||
       (state.initialDurationSeconds > 0 &&
-        Math.abs(state.initialDurationSeconds - end) > 0.25) ||
+        !durationMatches(state.initialDurationSeconds, end)) ||
       (state.editDurationSeconds > 0 &&
         Math.abs(state.editDurationSeconds - end) > 0.25)
     )
@@ -455,6 +505,7 @@ export function inspectFragments(input: {
       decodeEndSeconds: state.decodeEnd / state.timescale,
       presentationStartSeconds: start,
       presentationEndSeconds: end,
+      ...(state.edit ? { edit: state.edit } : {}),
     });
   }
   const video = summaryTracks.find((track) => track.type === "video")!;
@@ -472,10 +523,10 @@ export function inspectFragments(input: {
   );
   if (
     (input.movieDurationSeconds > 0 &&
-      Math.abs(input.movieDurationSeconds - durationSeconds) > 0.25) ||
+      !durationMatches(input.movieDurationSeconds, durationSeconds)) ||
     (declaredDuration !== null &&
       declaredDuration > 0 &&
-      Math.abs(declaredDuration - durationSeconds) > 0.25)
+      !durationMatches(declaredDuration, durationSeconds))
   )
     fail("fragment_duration_mismatch");
   const randomAccessIndex = input.mfra

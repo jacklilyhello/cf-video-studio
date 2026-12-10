@@ -76,13 +76,17 @@
 
 原片版本 `mode='source',manifest='source.mp4'`，创建绑定 `sourceEtag,sourceRevision` 与 `attestation:{played:true,seeked:true,audioConfirmed:true,durationSeconds,seekFromSeconds,seekToSeconds}`。这是管理员实播/拖动/音画或无音轨声明，与服务端结构证明分别记录，不是完整解码或HLS转换。私有预览不保存访客历史。
 
-当前parser `iso-bmff-source-v5`；证明六字段为 `video_id,object_key,source_revision,source_etag,source_bytes,parser_version`，固定JSON≤4096 UTF-8字节。完整兼容结果和最终身份复核后才存verified。证明跨isolate且不按五分钟过期；所有媒体仍检查身份/真实HEAD。明确重验/创建原片版本撤销旧证明并新验，失败不回落旧证明。90秒元数据时限、页面100秒等待与处理期限独立；完整检查后已发D1条件写可能在HTTP超时后完成，不能把超时等同未保存。
+当前parser `iso-bmff-source-v6`；证明六字段为 `video_id,object_key,source_revision,source_etag,source_bytes,parser_version`，固定JSON≤4096 UTF-8字节。完整兼容结果和最终身份复核后才存verified。证明跨isolate且不按五分钟过期；所有媒体仍检查身份/真实HEAD。明确重验/创建原片版本撤销旧证明并新验，失败不回落旧证明。90秒元数据时限、页面100秒等待与处理期限独立；完整检查后已发D1条件写可能在HTTP超时后完成，不能把超时等同未保存。
 
 结构限总读取5MiB、moov最多4MiB、完整moof≤64KiB、1024片段、100万fragment samples；普通顶层128个，识别moof后最多4096。4KiB lookahead计入总量，可含小payload前缀但不解码。只支持受限H.264/AVC、可选单AAC-LC双声道、普通/部分fMP4；未知、加密、分组样本、不支持sidx/寻址/flags或超限保守拒绝。
 
 fMP4验证轨道/序号/sample范围、mdat归属、无重叠、decode/presentation连续时间/时长及可选尾索引。tfra仅接受完整一致的实际traf顺序，或FFmpeg所有traf=1的轨道ID兼容约定，每条仍核轨道/offset/time/run/sample/sync；不混用坐标。仅元数据证明，`serverDecoded:false`；兼容映射不声称原始ordinal完全标准化或所有播放器可拖动。
 
-普通MP4支持一段正常速率edit，或前置empty edit加一段正常速率edit；核对组合时长/样本范围，保留实际音画偏移，不剥离/改写。fMP4/MSE的edit支持不因此扩大。MSE完整索引路径闭合Range验证ETag/大小/长度/类型；初始化/尾索引各256KiB、单片16MiB、有限保留32MiB，仅内存改寻址，不改源。附加后失败需明确原生重试。
+普通MP4支持一段正常速率edit，或前置empty edit加一段正常速率edit，核对组合时长/样本范围并保留音画偏移。fMP4支持可精确表示为单条MSE编辑的前置空编辑加一段正常速率媒体编辑。媒体编辑的时长字段为零并延续至轨道结尾。空编辑的时长须能精确换算为轨道时间单位，合并后的媒体起点须非负，且媒体编辑起点前无待裁剪样本。通过核验的轨道在 `fragmented.tracks[].edit` 记录 `movieStartTicks`、`movieTimescale` 和 `mediaStartTicks`。
+
+当非零 `mvhd` 和 `mehd` 一致声明了已核验时间轴时长向上取整后的秒数时，检查器可接受一致的整秒时长声明。呈现时长仍由已核验的样本时间轴计算。
+
+MSE在内存调整初始化段的编辑列表和片段寻址，保留原片和编码样本。完整索引路径的闭合Range仍验证ETag/大小/长度/类型，初始化和尾索引各256KiB、单片16MiB、有限保留32MiB。附加后失败需明确原生重试。
 
 原片/独立MP4流式返回 `video/mp4`、Accept-Ranges、GET/HEAD、单Range206，非法416及`Content-Range:bytes */size`，支持If-Range。私有准备90秒但返回body没有90秒播放期限；日志的response_started仅表示服务端构造Response，不证明客户端首字节/解码。手动连接诊断HEAD、首尾≤64KiB及416，每项15秒，严格BYOB读不可用时标未核实，不构成实播/发布证据。
 
@@ -157,13 +161,17 @@ Authenticated legacy manual usage returns `410 manual_usage_retired`; upload app
 
 Source versions use `mode='source',manifest='source.mp4'`. Creation binds `sourceEtag,sourceRevision` and `attestation:{played:true,seeked:true,audioConfirmed:true,durationSeconds,seekFromSeconds,seekToSeconds}`. This records human browser playback, seeking and audio/video or no-audio confirmation separately from server structure checks. It is neither full decode nor HLS conversion. Private preview saves no visitor history.
 
-The current parser is `iso-bmff-source-v5`. D1 proofs match video, key, revision, ETag, bytes and parser, contain at most 4096 bytes of fixed-schema JSON, and require complete compatible inspection plus final identity verification. They persist across isolates without a five-minute expiry; media still verifies actual HEAD and identity. Explicit checks and source-version creation invalidate the old proof and scan afresh. Metadata has a 90-second server deadline and a 100-second page wait, separate from processing limits. A conditional D1 write issued after complete inspection may persist after an HTTP timeout.
+The current parser is `iso-bmff-source-v6`. D1 proofs match video, key, revision, ETag, bytes and parser, contain at most 4096 bytes of fixed-schema JSON, and require complete compatible inspection plus final identity verification. They persist across isolates without a five-minute expiry; media still verifies actual HEAD and identity. Explicit checks and source-version creation invalidate the old proof and scan afresh. Metadata has a 90-second server deadline and a 100-second page wait, separate from processing limits. A conditional D1 write issued after complete inspection may persist after an HTTP timeout.
 
 Inspection bounds are 5 MiB total reads, 4 MiB of moov, 64 KiB per complete moof, 1024 fragments and one million fragment samples. Classic MP4 allows 128 top-level boxes; fragmented scanning permits 4096 after identifying moof. The 4 KiB lookahead counts toward the total and may read a small payload prefix without decoding. Supported H.264/AVC may have one AAC-LC stereo track or no audio. Encrypted/grouped samples, unsupported sidx/addressing/flags, unknown layouts and exceeded bounds fail conservatively.
 
 Fragment checks verify track associations, sequence numbers, sample ranges within mdat, non-overlap, decode/presentation timelines, durations and optional trailing indexes. tfra must consistently use actual traf order or FFmpeg's all-traf=1 track-ID convention. Every track, offset, time, run, sample and sync reference is still checked; mixed coordinates fail. `serverDecoded:false` remains explicit. Compatibility mapping does not normalize raw ordinals or guarantee seeking in every player.
 
-Classic MP4 accepts one normal-rate edit, or a leading empty edit followed by one normal-rate edit. Combined duration and sample ranges are verified, preserving audio/video offsets without rewriting. This does not broaden fragmented/MSE edit handling. Fully indexed MSE uses closed ranges with ETag, size, length and type checks: initialization/index at most 256 KiB each, fragments 16 MiB and retained encoded fragments 32 MiB. Only addressing changes in memory; errors after attachment require explicit native retry.
+Classic MP4 accepts one normal-rate edit, or a leading empty edit followed by one normal-rate edit. The checker verifies the combined duration and sample ranges and preserves audio/video offsets. fMP4 can also use a leading empty edit followed by one open-ended, normal-rate media edit with a duration field of zero. The empty duration must convert exactly to track ticks, the equivalent single edit must have a nonnegative media start, and there must be no samples to trim before the original media start. The proof records `movieStartTicks`, `movieTimescale` and `mediaStartTicks` in `fragmented.tracks[].edit` for those tracks.
+
+Consistent whole-second duration declarations can pass when both nonzero `mvhd` and `mehd` report the verified timeline duration rounded up to a whole second. Presentation duration still comes from the verified sample timelines.
+
+MSE adjusts the initialization edit list and fragment addressing in memory, preserving the source and encoded samples. Fully indexed MSE verifies ETag, size, length and type on closed ranges. Initialization and index reads are capped at 256 KiB each, fragments at 16 MiB and retained encoded fragments at 32 MiB. Errors after attachment require explicit native retry.
 
 Source and independent MP4 streams provide video/mp4, GET/HEAD, Accept-Ranges, single-range 206/416 and If-Range. Private response preparation has a 90-second deadline; the returned media body has no such playback deadline. `response_started` proves response construction, not client receipt or decoding. Manual connection checks issue HEAD, first/last ranges of at most 64 KiB and an out-of-range request, waiting at most 15 seconds each. Missing bounded BYOB support leaves body verification unknown and never supplies playback/publication evidence.
 

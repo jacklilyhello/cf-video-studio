@@ -46,7 +46,7 @@ const rename = (b: Uint8Array, at: number, name: string) =>
 describe("bounded fragmented MP4 source inspection", () => {
   it("derives full duration from continuous fragments with empty init tables", async () => {
     const result = await inspect(fragmentedMp4Fixture({ fragments: 3 }));
-    expect(SOURCE_MP4_PARSER_VERSION).toBe("iso-bmff-source-v5");
+    expect(SOURCE_MP4_PARSER_VERSION).toBe("iso-bmff-source-v6");
     expect(result).toMatchObject({
       compatible: true,
       reasons: [],
@@ -122,6 +122,49 @@ describe("bounded fragmented MP4 source inspection", () => {
       durationSeconds: 2,
     });
   });
+  it("verifies a short leading video edit and measures duration on the movie timeline", async () => {
+    const result = await inspect(
+      fragmentedMp4Fixture({ index: true, leadingEdit: true }),
+    );
+    expect(result).toMatchObject({
+      compatible: true,
+      reasons: [],
+      fragmented: {
+        randomAccessIndex: { entries: 4 },
+        tracks: [
+          {
+            type: "video",
+            timescale: 90000,
+            presentationStartSeconds: 0.033,
+            edit: {
+              movieStartTicks: 33,
+              movieTimescale: 1000,
+              mediaStartTicks: 3000,
+            },
+          },
+          {
+            type: "audio",
+            timescale: 44100,
+            presentationStartSeconds: 0,
+            presentationEndSeconds: 2,
+          },
+        ],
+      },
+    });
+    expect(result.durationSeconds).toBeCloseTo(2.033, 8);
+    expect(result.fragmented?.tracks[1]).not.toHaveProperty("edit");
+  });
+  it.each([
+    { leadingEdit: { segmentTicks: 2000 }, reason: "finite edit" },
+    { leadingEdit: { mediaStartTicks: 2000 }, reason: "negative converted offset" },
+    { leadingEdit: { videoTimescale: 44100 }, reason: "fractional converted offset" },
+    { leadingEdit: { firstVideoCts: 2000 }, reason: "sample before the edit" },
+  ])("rejects an unsupported leading timeline with $reason", async ({ leadingEdit }) => {
+    expect(await inspect(fragmentedMp4Fixture({ leadingEdit }))).toMatchObject({
+      compatible: false,
+      reasons: ["unsupported_edit_list"],
+    });
+  });
   it("cross-checks a nonzero mehd duration in the movie timescale", async () => {
     expect(
       await inspect(fragmentedMp4Fixture({ mehdSeconds: 2 })),
@@ -133,6 +176,36 @@ describe("bounded fragmented MP4 source inspection", () => {
       reasons: ["fragment_duration_mismatch"],
     });
   });
+  it.each([
+    { movieSeconds: 2, fragmentSeconds: 2, compatible: true },
+    { movieSeconds: 2, fragmentSeconds: 2.1, compatible: false },
+    { movieSeconds: 2.1, fragmentSeconds: 2.1, compatible: false },
+    { movieSeconds: 3, fragmentSeconds: 3, compatible: false },
+  ])(
+    "checks a whole-second ceiling against the verified samples ($movieSeconds/$fragmentSeconds)",
+    async ({ movieSeconds, fragmentSeconds, compatible }) => {
+      const b = fragmentedMp4Fixture({
+        index: true,
+        leadingEdit: true,
+        mehdSeconds: fragmentSeconds,
+      });
+      set(b, descendants(b, "mvhd")[0].data + 16, movieSeconds * 1000);
+      const scales = [90000, 44100];
+      const media = descendants(b, "mdhd");
+      const lastRuns = descendants(b, "trun").slice(-2);
+      for (const [i, scale] of scales.entries()) {
+        set(b, media[i].data + 16, movieSeconds * scale);
+        // Shorten the last two samples per track without changing addressing.
+        const firstDuration = lastRuns[i].data + 12;
+        set(b, firstDuration, scale * 0.24);
+        set(b, firstDuration + (i === 0 ? 16 : 12), scale * 0.24);
+      }
+      const result = await inspect(b);
+      expect(result.compatible).toBe(compatible);
+      if (compatible) expect(result.durationSeconds).toBeCloseTo(1.513, 8);
+      else expect(result.reasons).toEqual(["fragment_duration_mismatch"]);
+    },
+  );
   it("keeps classic-only callers bounded by rejecting the first moof header", async () => {
     const b = fragmentedMp4Fixture({ fragments: 80, mdatPadding: 8192 });
     const read = vi.fn(async (offset: number, length: number) =>
